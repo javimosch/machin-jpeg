@@ -1,0 +1,156 @@
+// huff.src — bit reader + canonical Huffman fast tables for baseline JPEG.
+// Tables are direct-indexed by the next 16 bits of the stream: entry is
+// (len << 8) | symbol, len 0 = invalid.
+
+// bitbuf layout (alloc'd mem, 6 i64 cells):
+//   0: pos (next byte index in scan data)
+//   1: bit accumulator (left-aligned bits)
+//   2: bit count in accumulator
+//   3: scan data base ptr
+//   4: scan end (byte index limit)
+
+func br_init(bs, base, pos, end) {
+    poke_i64(bs, 0, pos)
+    poke_i64(bs, 8, 0)
+    poke_i64(bs, 16, 0)
+    poke_i64(bs, 24, base)
+    poke_i64(bs, 32, end)
+}
+
+// br_fill tops the accumulator up to >= 32 bits when possible.
+func br_fill(bs) {
+    cnt := peek_i64(bs, 16)
+    if cnt >= 32 { return 0 }
+    acc := peek_i64(bs, 8)
+    pos := peek_i64(bs, 0)
+    base := peek_i64(bs, 24)
+    end := peek_i64(bs, 32)
+    for cnt <= 56 {
+        if pos >= end { break }
+        b := peek_u8(base, pos)
+        if b == 255 {
+            if pos + 1 < end && peek_u8(base, pos + 1) == 0 {
+                pos = pos + 2
+            } else {
+                // marker or end of scan: stop filling, pad with zero bits
+                break
+            }
+        } else {
+            pos = pos + 1
+        }
+        acc = acc | (b << (56 - cnt))
+        cnt = cnt + 8
+    }
+    poke_i64(bs, 0, pos)
+    poke_i64(bs, 8, acc)
+    poke_i64(bs, 16, cnt)
+    return 0
+}
+
+// br_get16 returns the next 16 bits as an index (padded with zeros).
+func br_get16(bs) {
+    br_fill(bs)
+    acc := peek_i64(bs, 8)
+    cnt := peek_i64(bs, 16)
+    v := ushr(acc, 48)
+    if cnt < 16 {
+        v = ushr(acc, 64 - 16)
+    }
+    return v
+}
+
+// br_take consumes n bits (n <= 16 after a get16 decode).
+func br_take(bs, n) {
+    acc := peek_i64(bs, 8)
+    cnt := peek_i64(bs, 16)
+    acc = acc << n
+    cnt = cnt - n
+    if cnt < 0 { cnt = 0 }
+    poke_i64(bs, 8, acc)
+    poke_i64(bs, 16, cnt)
+    return 0
+}
+
+// br_align drops bits to the next byte boundary and resets the accumulator.
+func br_align(bs) {
+    poke_i64(bs, 8, 0)
+    poke_i64(bs, 16, 0)
+    return 0
+}
+
+// br_skip_rst advances past a restart marker (FF D0..D7) at the byte position.
+func br_skip_rst(bs) {
+    pos := peek_i64(bs, 0)
+    base := peek_i64(bs, 24)
+    end := peek_i64(bs, 32)
+    for pos < end && peek_u8(base, pos) != 255 { pos = pos + 1 }
+    if pos + 1 < end && peek_u8(base, pos) == 255 && peek_u8(base, pos + 1) >= 208 && peek_u8(base, pos + 1) <= 215 {
+        pos = pos + 2
+    }
+    poke_i64(bs, 0, pos)
+    return 0
+}
+
+// huff_build fills lut (65536 u16 entries... use i32 cells of 4 bytes: 256KB)
+// from counts[1..16] and symbols. lut entries: (len << 8) | symbol.
+func huff_build(lut, counts, syms) {
+    i := 0
+    for i < 65536 {
+        poke_i32(lut, i * 4, 0)
+        i = i + 1
+    }
+    code := 0
+    k := 0
+    lens := 1
+    for lens <= 16 {
+        n := peek_u8(counts, lens)
+        j := 0
+        for j < n {
+            sym := peek_u8(syms, k)
+            lo := code << (16 - lens)
+            hi := lo + (1 << (16 - lens))
+            e := lo
+            for e < hi {
+                poke_i32(lut, e * 4, (lens << 8) | sym)
+                e = e + 1
+            }
+            code = code + 1
+            k = k + 1
+            j = j + 1
+        }
+        code = code << 1
+        lens = lens + 1
+    }
+    return 0
+}
+
+// huff_decode decodes one symbol using lut. Returns -1 on failure.
+func huff_decode(bs, lut) {
+    br_fill(bs)
+    acc := peek_i64(bs, 8)
+    idx := int(ushr(acc, 48))
+    if idx < 0 { idx = 0 }
+    if idx > 65535 { idx = 65535 }
+    e := peek_i32(lut, idx * 4)
+    if e == 0 { return -1 }
+    br_take(bs, ushr(e, 8))
+    return e & 255
+}
+
+// br_bits reads s bits as a raw integer (s in 1..16).
+func br_bits(bs, s) {
+    br_fill(bs)
+    acc := peek_i64(bs, 8)
+    v := int(ushr(acc, 64 - s))
+    br_take(bs, s)
+    return v
+}
+
+// jreceive + jextend: read s bits and sign-extend per JPEG rules.
+func br_extval(bs, s) {
+    v := br_bits(bs, s)
+    if v < (1 << (s - 1)) {
+        v = v - (1 << s) + 1
+    }
+    return v
+}

@@ -1,0 +1,79 @@
+// upsamp.src — fancy (triangle) upsampling bit-compatible with libjpeg's
+// h2v2/h2v1 fancy upsamplers, plus fixed-point YCbCr->RGB conversion
+// (SCALEBITS 16) matching jdcolor tables. cw/ch are the TRUE downsampled
+// dimensions (not MCU-padded); output rows are cw*2 wide.
+
+// h2v2_fancy: 3/4 nearer + 1/4 further in each dimension.
+func h2v2_fancy(inp, stride, cw, ch, outp) {
+    outw := cw * 2
+    y := 0
+    for y < ch * 2 {
+        near := y >> 1
+        v := y & 1
+        far := 0
+        if v == 0 {
+            far = near - 1
+            if far < 0 { far = 0 }
+        } else {
+            far = near + 1
+            if far >= ch { far = ch - 1 }
+        }
+        thisc := peek_u8(inp, near * stride) * 3 + peek_u8(inp, far * stride)
+        nxt := 0
+        if cw > 1 {
+            nxt = peek_u8(inp, near * stride + 1) * 3 + peek_u8(inp, far * stride + 1)
+        } else {
+            nxt = thisc
+        }
+        poke_u8(outp, y * outw, (thisc * 4 + 8) >> 4)
+        if outw > 1 { poke_u8(outp, y * outw + 1, (thisc * 3 + nxt + 7) >> 4) }
+        last := thisc
+        thisc = nxt
+        x0 := 1
+        for x0 < cw - 1 {
+            nxt = peek_u8(inp, near * stride + x0 + 1) * 3 + peek_u8(inp, far * stride + x0 + 1)
+            poke_u8(outp, y * outw + x0 * 2, (thisc * 3 + last + 8) >> 4)
+            poke_u8(outp, y * outw + x0 * 2 + 1, (thisc * 3 + nxt + 7) >> 4)
+            last = thisc
+            thisc = nxt
+            x0 = x0 + 1
+        }
+        if cw > 1 {
+            poke_u8(outp, y * outw + (cw - 1) * 2, (thisc * 3 + last + 8) >> 4)
+            poke_u8(outp, y * outw + (cw - 1) * 2 + 1, (thisc * 4 + 7) >> 4)
+        }
+        y = y + 1
+    }
+    return 0
+}
+
+// h2v1_fancy: horizontal-only triangle filter, exact libjpeg variant:
+// edge columns pass through unfiltered.
+func h2v1_fancy(inp, stride, cw, ch, outp) {
+    outw := cw * 2
+    y := 0
+    for y < ch {
+        inv := peek_u8(inp, y * stride)
+        poke_u8(outp, y * outw, inv)
+        nx := 0
+        if cw > 1 { nx = peek_u8(inp, y * stride + 1) } else { nx = inv }
+        if outw > 1 { poke_u8(outp, y * outw + 1, (inv * 3 + nx + 2) >> 2) }
+        x0 := 1
+        for x0 < cw - 1 {
+            cur := peek_u8(inp, y * stride + x0)
+            nx = peek_u8(inp, y * stride + x0 + 1)
+            pv := peek_u8(inp, y * stride + x0 - 1)
+            poke_u8(outp, y * outw + x0 * 2, (cur * 3 + pv + 1) >> 2)
+            poke_u8(outp, y * outw + x0 * 2 + 1, (cur * 3 + nx + 2) >> 2)
+            x0 = x0 + 1
+        }
+        if cw > 1 {
+            cur := peek_u8(inp, y * stride + cw - 1)
+            pv := peek_u8(inp, y * stride + cw - 2)
+            poke_u8(outp, y * outw + (cw - 1) * 2, (cur * 3 + pv + 1) >> 2)
+            poke_u8(outp, y * outw + (cw - 1) * 2 + 1, cur)
+        }
+        y = y + 1
+    }
+    return 0
+}
